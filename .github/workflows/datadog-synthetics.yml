@@ -3,37 +3,62 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-permissions:
-  contents: read
+
+permissions: {}
 
 jobs:
   monitoring:
     name: Datadog external monitoring
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: monitoring
+    permissions:
+      id-token: write
+    env:
+      DATADOG_SITE: ${{ vars.DD_SITE || 'datadoghq.com' }}
+      DD_ORG_UUID: ${{ vars.DD_ORG_UUID }}
     steps:
-      - name: Verify monitoring credentials are available
+      # No checkout or repository scripts in the credential-bearing job.
+      - name: Validate the Datadog site
+        shell: bash
+        run: |
+          case "$DATADOG_SITE" in
+            datadoghq.com|us3.datadoghq.com|us5.datadoghq.com|datadoghq.eu|ap1.datadoghq.com|ap2.datadoghq.com|uk1.datadoghq.com|ddog-gov.com|us2.ddog-gov.com) ;;
+            *) echo "::error::Check DD_SITE in monitoring. Use a Datadog site hostname."; exit 1 ;;
+          esac
+
+      - name: Install the Datadog CLI and Synthetics plugin
+        run: |
+          npm install --ignore-scripts --no-save --no-audit --no-fund \
+            @datadog/datadog-ci@5.29.0 @datadog/datadog-ci-plugin-synthetics@5.29.0
+
+      - name: Exchange GitHub identity for a short-lived Datadog token
+        if: env.DD_ORG_UUID != ''
+        id: wif
+        uses: DataDog/datadog-workload-identity-federation-github-action/identity@c99aa70b13689969f606ae732c7f9eaaeb44cd70
+        with:
+          org_uuid: ${{ env.DD_ORG_UUID }}
+          site: ${{ env.DATADOG_SITE }}
+
+      - name: Run tagged Synthetic tests
         shell: bash
         env:
-          DD_API_KEY: ${{ secrets.DD_API_KEY }}
-          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          DD_ACCESS_TOKEN: ${{ steps.wif.outputs.access_token || (env.DD_ORG_UUID == '' && secrets.DD_ACCESS_TOKEN) || '' }}
+          DD_API_KEY: ${{ env.DD_ORG_UUID == '' && (secrets.DD_API_KEY || secrets.DATADOG_API_KEY) || '' }}
+          DD_APP_KEY: ${{ env.DD_ORG_UUID == '' && (secrets.DD_APP_KEY || secrets.DATADOG_APP_KEY) || '' }}
         run: |
-          missing=()
-          [[ -n "$DD_API_KEY" ]] || missing+=(DD_API_KEY)
-          [[ -n "$DD_APP_KEY" ]] || missing+=(DD_APP_KEY)
-          if (( ${#missing[@]} )); then
-            echo "::error::Missing Actions secrets in this job: ${missing[*]}"
+          set -euo pipefail
+          if [[ -n "$DD_ACCESS_TOKEN" ]]; then
+            unset DD_API_KEY DD_APP_KEY
+          elif [[ -n "$DD_ORG_UUID" ]]; then
+            echo "::error::No token returned. Verify the Datadog identity mapping for this workflow on main."
+            exit 1
+          elif [[ -n "$DD_API_KEY" && -n "$DD_APP_KEY" ]]; then
+            unset DD_ACCESS_TOKEN
+          else
+            echo "::error::Configure a Datadog GitHub identity mapping and DD_ORG_UUID variable, a DD_ACCESS_TOKEN secret, or both DD_API_KEY and DD_APP_KEY secrets in monitoring."
             exit 1
           fi
-      - uses: actions/checkout@v4
-      - name: Run tagged Synthetic tests
-        uses: DataDog/synthetics-ci-github-action@87b505388a22005bb8013481e3f73a367b9a53eb
-        with:
-          api_key: ${{ secrets.DD_API_KEY }}
-          app_key: ${{ secrets.DD_APP_KEY }}
-          datadog_site: ${{ vars.DD_SITE || 'datadoghq.com' }}
-          test_search_query: 'tag:e2e-tests'
-          fail_on_critical_errors: 'true'
-          fail_on_timeout: 'true'
-          fail_on_missing_tests: 'true'
+          ./node_modules/.bin/datadog-ci synthetics run-tests --search 'tag:e2e-tests' \
+            --failOnCriticalErrors --failOnTimeout --failOnMissingTests
